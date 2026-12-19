@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hang the Escher</title>
+<script type="importmap">{"imports":{"three":"./three.module.min.js"}}</script>
+<style>
+:root{--bg:#1b1714;--ink:#f3ece2;--wood:#d9b98c;--mut:#b8ab9b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+#intro{min-height:100%;display:grid;place-items:center;padding:24px}
+.card{max-width:440px;text-align:center}
+.card img{width:min(70vw,300px);border-radius:3px;box-shadow:0 20px 50px #000a}
+h1{font:600 34px/1.1 Georgia,serif;margin:22px 0 8px}
+p{color:var(--mut);margin:6px 0}
+button{font:600 16px system-ui;border:0;border-radius:999px;padding:12px 18px;min-height:44px;background:var(--wood);color:#221a10;cursor:pointer}
+button:disabled{opacity:.45}
+button.ghost{background:#0009;color:#fff;border:1px solid #fff4}
+#start{margin-top:18px;font-size:18px;padding:14px 30px}
+#overlay{position:fixed;inset:0;pointer-events:none;color:#fff}
+#overlay[hidden]{display:none}
+#hint{position:absolute;top:max(16px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:#000a;padding:8px 14px;border-radius:12px;max-width:90vw;text-align:center}
+#bar{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));left:0;right:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:0 10px;pointer-events:auto}
+#bar .grp{display:flex;align-items:center;gap:6px;background:#0008;border-radius:999px;padding:4px}
+#bar .grp button{min-width:44px;padding:10px 12px}
+#size{min-width:90px;text-align:center;font-size:14px}
+</style>
+</head>
+<body>
+<div id="intro"><div class="card">
+  <img src="escher.jpg" alt="Escher, Hand with Reflecting Sphere, framed puzzle">
+  <h1>Hang the Escher</h1>
+  <p>Point your phone at a wall, tap to hang the framed puzzle, then walk around. It stays where you put it.</p>
+  <button id="start" disabled>Checking AR…</button>
+  <p id="why" style="font-size:14px"></p>
+  <p style="font-size:13px">Tip: plain white walls are hard to detect. Good light helps; aim at a spot with a switch, socket or edge first, or use “In front of me”.</p>
+</div></div>
+
+<div id="overlay" hidden>
+  <div id="hint">Move your phone slowly across the wall…</div>
+  <div id="bar">
+    <div class="grp"><button id="smaller">−</button><span id="size"></span><button id="bigger">+</button></div>
+    <div class="grp"><button id="down">↓</button><button id="up">↑</button></div>
+    <button id="move" class="ghost">Move</button>
+    <button id="front" class="ghost">In front of me</button>
+    <button id="exit" class="ghost">Exit</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+{
+const $ = id => document.getElementById(id);
+const W0 = 0.564, H0 = 0.76, DEPTH = 0.025;   // ~50x70 cm puzzle in a 3 cm frame
+let scale = 1; try { scale = +localStorage.getItem('escherScale') || 1 } catch {}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local');
+document.body.appendChild(renderer.domElement);
+renderer.domElement.style.cssText = 'position:fixed;inset:0;display:none';
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 50);
+
+// --- the framed picture ---
+const tex = new THREE.TextureLoader().load('escher.jpg');
+tex.colorSpace = THREE.SRGBColorSpace;
+tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+const art = new THREE.Group(); art.matrixAutoUpdate = false; art.visible = false;
+const body = new THREE.Group(); art.add(body);
+const box = new THREE.Mesh(new THREE.BoxGeometry(W0, H0, DEPTH), new THREE.MeshBasicMaterial({ color: 0x9c7a50 }));
+box.position.z = DEPTH / 2;
+const face = new THREE.Mesh(new THREE.PlaneGeometry(W0, H0), new THREE.MeshBasicMaterial({ map: tex }));
+face.position.z = DEPTH + 0.0005;
+const sc = document.createElement('canvas'); sc.width = sc.height = 256;
+const cx = sc.getContext('2d'); cx.filter = 'blur(14px)'; cx.fillStyle = '#000'; cx.fillRect(40, 44, 176, 180);
+const shadowTex = new THREE.CanvasTexture(sc);
+const shadow = new THREE.Mesh(new THREE.PlaneGeometry(W0 * 1.45, H0 * 1.45),
+  new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity: 0.45, depthWrite: false }));
+shadow.position.set(0.004, -0.012, 0.002);
+body.add(shadow, box, face);
+scene.add(art);
+
+// --- reticle: outline of where the frame will go ---
+const reticle = new THREE.Group(); reticle.matrixAutoUpdate = false; reticle.visible = false;
+const rBody = new THREE.Group(); reticle.add(rBody);
+const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(
+  [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => new THREE.Vector3(x * W0 / 2, y * H0 / 2, 0.003))),
+  new THREE.LineBasicMaterial({ color: 0xffffff }));
+const ghost = new THREE.Mesh(new THREE.PlaneGeometry(W0, H0),
+  new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.45, depthWrite: false }));
+ghost.position.z = 0.002;
+const dot = new THREE.Mesh(new THREE.RingGeometry(0.015, 0.022, 32), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+dot.position.z = 0.004;
+rBody.add(ghost, outline, dot);
+scene.add(reticle);
+
+function applyScale() {
+  body.scale.set(scale, scale, 1); rBody.scale.set(scale, scale, 1);
+  $('size').textContent = `${Math.round(W0 * scale * 100)} × ${Math.round(H0 * scale * 100)} cm`;
+  try { localStorage.setItem('escherScale', scale) } catch {}
+}
+applyScale();
+
+// --- state ---
+let session = null, hitSource = null, lastHit = null, wallOK = false;
+let mode = 'placing';            // 'placing' | 'placed'
+let anchor = null, anchorOffset = null, pendingAnchor = false;
+const placed = new THREE.Matrix4();  // world matrix when no anchor
+const candidate = new THREE.Matrix4();
+const UP = new THREE.Vector3(0, 1, 0);
+const hint = t => { $('hint').textContent = t };
+
+function uprightOnWall(pos, normal, out) {
+  const z = normal.clone(); z.y = 0;
+  if (z.lengthSq() < 1e-6) return false;
+  z.normalize();
+  const x = new THREE.Vector3().crossVectors(UP, z).normalize();
+  out.makeBasis(x, UP, z).setPosition(pos);
+  return true;
+}
+
+function setArt(m) { art.matrix.copy(m); art.matrixWorldNeedsUpdate = true; art.visible = true }
+
+async function hang(worldMatrix, makeAnchor) {
+  placed.copy(worldMatrix); setArt(placed);
+  mode = 'placed'; reticle.visible = false;
+  hint('Hung. Walk around: it stays put. Use ↑ ↓ to adjust height.');
+  dropAnchor();
+  if (!makeAnchor) return;
+  pendingAnchor = true;
+  try {
+    const a = await makeAnchor();
+    if (mode !== 'placed' || !pendingAnchor) { a.delete?.(); return }
+    anchor = a; anchorOffset = null;
+  } catch (e) { console.warn('anchor failed', e) }
+  pendingAnchor = false;
+}
+function dropAnchor() { anchor?.delete?.(); anchor = null; anchorOffset = null; pendingAnchor = false }
+
+function onSelect() {
+  if (mode !== 'placing' || !lastHit) return;
+  if (!wallOK) { hint('That looks like the floor or a table. Point at a wall.'); return }
+  const hit = lastHit;
+  hang(candidate, hit.createAnchor ? () => hit.createAnchor() : null);
+}
+
+function placeInFront(frame) {
+  const ref = renderer.xr.getReferenceSpace();
+  const vp = frame.getViewerPose(ref); if (!vp) return;
+  const m = new THREE.Matrix4().fromArray(vp.transform.matrix);
+  const camPos = new THREE.Vector3().setFromMatrixPosition(m);
+  const fwd = new THREE.Vector3(0, 0, -1).transformDirection(m); fwd.y = 0; fwd.normalize();
+  const pos = camPos.clone().addScaledVector(fwd, 1.5);
+  const w = new THREE.Matrix4(); uprightOnWall(pos, fwd.clone().negate(), w);
+  const q = new THREE.Quaternion().setFromRotationMatrix(w);
+  const make = frame.createAnchor
+    ? () => frame.createAnchor(new XRRigidTransform({ x: pos.x, y: pos.y, z: pos.z }, { x: q.x, y: q.y, z: q.z, w: q.w }), ref)
+    : null;
+  hang(w, make);
+}
+
+let wantFront = false;
+renderer.setAnimationLoop((t, frame) => {
+  if (frame) {
+    const ref = renderer.xr.getReferenceSpace();
+    if (wantFront) { wantFront = false; placeInFront(frame) }
+    if (mode === 'placing' && hitSource) {
+      const hits = frame.getHitTestResults(hitSource);
+      lastHit = hits[0] || null;
+      if (lastHit) {
+        const p = lastHit.getPose(ref);
+        const m = new THREE.Matrix4().fromArray(p.transform.matrix);
+        const pos = new THREE.Vector3().setFromMatrixPosition(m);
+        const n = new THREE.Vector3().setFromMatrixColumn(m, 1).normalize();
+        wallOK = Math.abs(n.y) < 0.4 && uprightOnWall(pos, n, candidate);
+        if (wallOK) {
+          reticle.matrix.copy(candidate); reticle.matrixWorldNeedsUpdate = true;
+          reticle.visible = true; outline.material.color.set(0xffffff); dot.material.color.set(0xffffff);
+          hint('Tap anywhere to hang it here.');
+        } else {
+          reticle.visible = false; hint('Point at a wall (that looks like the floor).');
+        }
+      } else { reticle.visible = false; hint('Move your phone slowly across the wall…') }
+    }
+    if (mode === 'placed' && anchor) {
+      const ap = frame.getPose(anchor.anchorSpace, ref);
+      if (ap) {
+        const A = new THREE.Matrix4().fromArray(ap.transform.matrix);
+        if (!anchorOffset) anchorOffset = A.clone().invert().multiply(placed);
+        const m = A.clone().multiply(anchorOffset);   // follows the anchor as ARCore refines it
+        placed.copy(m); setArt(m);
+      }
+    }
+  }
+  renderer.render(scene, camera);
+});
+
+// height nudge applies to `placed` (world), anchor offset is re-derived each frame from it
+function nudgeWorld(dy) {
+  if (mode !== 'placed') return;
+  placed.premultiply(new THREE.Matrix4().makeTranslation(0, dy, 0));
+  if (anchor) {
+    // re-derive offset on next frame from the nudged world matrix
+    anchorOffset = null;
+  }
+  setArt(placed);
+}
+
+async function startAR() {
+  const overlay = $('overlay');
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['hit-test'],
+      optionalFeatures: ['anchors', 'dom-overlay', 'plane-detection'],
+      domOverlay: { root: overlay }
+    });
+  } catch (e) { $('why').textContent = 'Could not start AR: ' + e.message; return }
+  overlay.hidden = false; $('intro').style.display = 'none'; renderer.domElement.style.display = 'block';
+  await renderer.xr.setSession(session);
+  const viewer = await session.requestReferenceSpace('viewer');
+  try { hitSource = await session.requestHitTestSource({ space: viewer, entityTypes: ['plane', 'point'] }) }
+  catch { hitSource = await session.requestHitTestSource({ space: viewer }) }
+  session.addEventListener('select', onSelect);
+  session.addEventListener('end', () => {
+    hitSource = null; session = null; dropAnchor(); mode = 'placing'; art.visible = reticle.visible = false;
+    overlay.hidden = true; $('intro').style.display = ''; renderer.domElement.style.display = 'none';
+  });
+  mode = 'placing'; hint('Move your phone slowly across the wall…');
+}
+
+// controls: don't let taps on buttons also count as "hang here"
+$('bar').addEventListener('beforexrselect', e => e.preventDefault());
+$('smaller').onclick = () => { scale = Math.max(0.3, +(scale - 0.05).toFixed(2)); applyScale() };
+$('bigger').onclick = () => { scale = Math.min(3, +(scale + 0.05).toFixed(2)); applyScale() };
+$('up').onclick = () => nudgeWorld(0.05);
+$('down').onclick = () => nudgeWorld(-0.05);
+$('move').onclick = () => { dropAnchor(); mode = 'placing'; art.visible = false; hint('Aim at the new spot and tap.') };
+$('front').onclick = () => { wantFront = true };
+$('exit').onclick = () => session?.end();
+$('start').onclick = startAR;
+addEventListener('resize', () => { if (!renderer.xr.isPresenting) renderer.setSize(innerWidth, innerHeight) });
+
+(async () => {
+  const b = $('start');
+  if (!window.isSecureContext) { b.textContent = 'Needs https'; $('why').textContent = 'Open this page from an https address.'; return }
+  const ok = navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+  if (ok) { b.disabled = false; b.textContent = 'Start AR' }
+  else { b.textContent = 'AR not available here'; $('why').textContent = 'Open this link in Chrome on an ARCore Android phone (like a Pixel) or in a Quest browser.' }
+})();
+}
+</script>
+</body>
+</html>
