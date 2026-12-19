@@ -24,6 +24,7 @@ button.ghost{background:#0009;color:#fff;border:1px solid #fff4}
 #bar{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));left:0;right:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:0 10px;pointer-events:auto}
 #bar .grp{display:flex;align-items:center;gap:6px;background:#0008;border-radius:999px;padding:4px}
 #bar .grp button{min-width:44px;padding:10px 12px}
+#mark{font-size:15px}
 #size{min-width:90px;text-align:center;font-size:14px}
 </style>
 </head>
@@ -34,14 +35,15 @@ button.ghost{background:#0009;color:#fff;border:1px solid #fff4}
   <p>Point your phone at a wall, tap to hang the framed puzzle, then walk around. It stays where you put it.</p>
   <button id="start" disabled>Checking AR…</button>
   <p id="why" style="font-size:14px"></p>
-  <p style="font-size:13px">Tip: plain white walls are hard to detect. Good light helps; aim at a spot with a switch, socket or edge first, or use “In front of me”.</p>
+  <p style="font-size:13px">Most accurate: in AR, press the back of your phone flat on the wall where the centre of the picture should go and tap “Mark centre”. Or aim at the wall and tap the screen.</p>
 </div></div>
 
 <div id="overlay" hidden>
   <div id="hint">Move your phone slowly across the wall…</div>
   <div id="bar">
     <div class="grp"><button id="smaller">−</button><span id="size"></span><button id="bigger">+</button></div>
-    <div class="grp"><button id="down">↓</button><button id="up">↑</button></div>
+    <div class="grp"><button id="left">←</button><button id="down">↓</button><button id="up">↑</button><button id="right">→</button></div>
+    <button id="mark">Mark centre (phone on wall)</button>
     <button id="move" class="ghost">Move</button>
     <button id="front" class="ghost">In front of me</button>
     <button id="exit" class="ghost">Exit</button>
@@ -128,7 +130,7 @@ function setArt(m) { art.matrix.copy(m); art.matrixWorldNeedsUpdate = true; art.
 async function hang(worldMatrix, makeAnchor) {
   placed.copy(worldMatrix); setArt(placed);
   mode = 'placed'; reticle.visible = false;
-  hint('Hung. Walk around: it stays put. Use ↑ ↓ to adjust height.');
+  hint('Hung. Walk around: it stays put. Arrows move it 2 cm.');
   dropAnchor();
   if (!makeAnchor) return;
   pendingAnchor = true;
@@ -163,11 +165,14 @@ function placeInFront(frame) {
   hang(w, make);
 }
 
-let wantFront = false;
+let wantFront = false, wantMark = false;
 renderer.setAnimationLoop((t, frame) => {
   if (frame) {
     const ref = renderer.xr.getReferenceSpace();
+    const vp = frame.getViewerPose(ref);
+    if (vp && !vp.emulatedPosition) { goodPose = vp.transform; goodTime = t }
     if (wantFront) { wantFront = false; placeInFront(frame) }
+    if (wantMark) { wantMark = false; markOnWall(frame, t) }
     if (mode === 'placing' && hitSource) {
       const hits = frame.getHitTestResults(hitSource);
       lastHit = hits[0] || null;
@@ -199,15 +204,34 @@ renderer.setAnimationLoop((t, frame) => {
   renderer.render(scene, camera);
 });
 
-// height nudge applies to `placed` (world), anchor offset is re-derived each frame from it
-function nudgeWorld(dy) {
+// nudge along the wall: x = left/right, y = up/down (picture's own axes)
+function nudge(dx, dy) {
   if (mode !== 'placed') return;
-  placed.premultiply(new THREE.Matrix4().makeTranslation(0, dy, 0));
-  if (anchor) {
-    // re-derive offset on next frame from the nudged world matrix
-    anchorOffset = null;
-  }
+  placed.multiply(new THREE.Matrix4().makeTranslation(dx, dy, 0));
+  if (anchor) anchorOffset = null;   // re-derived from `placed` next frame
   setArt(placed);
+}
+
+// phone pressed flat on the wall: back camera faces the wall, screen faces the room.
+// The viewer's +Z axis (out of the screen) is the wall normal; its position is the centre.
+let goodPose = null, goodTime = 0;
+function markOnWall(frame, t) {
+  const ref = renderer.xr.getReferenceSpace();
+  const vp = frame.getViewerPose(ref);
+  let pose = vp && !vp.emulatedPosition ? vp.transform : null;
+  if (!pose && goodPose && t - goodTime < 1500) pose = goodPose;   // tracking drops when the camera is covered
+  if (!pose) { hint('Lost tracking. Lift the phone a little off the wall and try again.'); return }
+  const m = new THREE.Matrix4().fromArray(pose.matrix);
+  const pos = new THREE.Vector3().setFromMatrixPosition(m);
+  const n = new THREE.Vector3(0, 0, 1).transformDirection(m);
+  const w = new THREE.Matrix4();
+  if (!uprightOnWall(pos, n, w)) { hint('Hold the phone upright against the wall, not flat on a table.'); return }
+  const q = new THREE.Quaternion().setFromRotationMatrix(w);
+  const make = frame.createAnchor
+    ? () => frame.createAnchor(new XRRigidTransform({ x: pos.x, y: pos.y, z: pos.z }, { x: q.x, y: q.y, z: q.z, w: q.w }), ref)
+    : null;
+  hang(w, make);
+  hint('Centre marked. Step back to see it. Use the arrows to fine-tune.');
 }
 
 async function startAR() {
@@ -236,8 +260,12 @@ async function startAR() {
 $('bar').addEventListener('beforexrselect', e => e.preventDefault());
 $('smaller').onclick = () => { scale = Math.max(0.3, +(scale - 0.05).toFixed(2)); applyScale() };
 $('bigger').onclick = () => { scale = Math.min(3, +(scale + 0.05).toFixed(2)); applyScale() };
-$('up').onclick = () => nudgeWorld(0.05);
-$('down').onclick = () => nudgeWorld(-0.05);
+const STEP = 0.02;   // 2 cm per tap
+$('up').onclick = () => nudge(0, STEP);
+$('down').onclick = () => nudge(0, -STEP);
+$('left').onclick = () => nudge(-STEP, 0);
+$('right').onclick = () => nudge(STEP, 0);
+$('mark').onclick = () => { wantMark = true };
 $('move').onclick = () => { dropAnchor(); mode = 'placing'; art.visible = false; hint('Aim at the new spot and tap.') };
 $('front').onclick = () => { wantFront = true };
 $('exit').onclick = () => session?.end();
